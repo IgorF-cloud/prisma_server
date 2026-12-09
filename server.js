@@ -940,6 +940,12 @@ function roomsVisibleTo(userId) {
     .map(toPublicRoom);
 }
 
+// `presenceClients` (2026-12-09) — userId -> ["windows", "web"], de ONDE
+// cada pessoa online está conectada (ver presence.platformsSnapshot). Vai
+// em todo pacote que leva `presence`, num campo À PARTE: o app publicado
+// lê os valores do `presence` como "online"/"busy", e mudar a forma dele
+// quebraria quem ainda não atualizou. Campo novo, cliente velho ignora.
+//
 // Estado de presença de todo mundo que está conectado agora.
 // online/offline vem dos sockets; "busy" é a preferência salva no banco,
 // que o cache abaixo mantém em memória pra não consultar a cada
@@ -973,11 +979,13 @@ function broadcastRooms() {
     .filter((room) => isRoomReady(room.name) && !room.private)
     .map(toPublicRoom);
 
+  const presenceClients = presence.platformsSnapshot();
   const commonPayload = JSON.stringify({
     type: "rooms",
     rooms: publicRooms,
     userAvatars,
     presence: presenceMap,
+    presenceClients,
   });
 
   const hasPrivateRooms = Array.from(roomsState.values()).some((r) => r.private);
@@ -994,6 +1002,7 @@ function broadcastRooms() {
           rooms: roomsVisibleTo(userId),
           userAvatars,
           presence: presenceMap,
+          presenceClients,
         }),
       );
     }
@@ -3609,6 +3618,7 @@ app.get("/rooms", requireAuth, (req, res) => {
     rooms: roomsVisibleTo(req.userId),
     userAvatars: buildUserAvatarsDirectory(),
     presence: presenceSnapshot(),
+    presenceClients: presence.platformsSnapshot(),
   });
 });
 
@@ -4537,7 +4547,25 @@ const wss = new WebSocketServer({
   // que esses clientes esperam desde sempre.
   handleProtocols: (protocols) =>
     protocols.has(BEARER_SUBPROTOCOL) ? BEARER_SUBPROTOCOL : undefined,
+  // Teto de 4 KB por mensagem (2026-12-09). O padrão da lib é 100 MB, e
+  // até aqui nenhum cliente mandava nada por este socket. Agora o site
+  // manda o `{"type":"ping"}` do heartbeat (ver abaixo) — e só isso.
+  maxPayload: 4096,
 });
+
+// De onde vem um socket (2026-12-09) — o ícone de plataforma na lista de
+// membros. O app (1.7+) manda o mesmo `X-Prisma-Client` das rotas HTTP
+// (ver parseClient); o navegador não deixa mandar header nenhum, mas o
+// subprotocolo `prisma.bearer` só é usado pelo Prisma Web, então ele por
+// si só já diz "web". App antigo e Android não dizem nada: null, e a
+// tela só não desenha o ícone.
+function socketPlatform(req) {
+  const { platform } = parseClient(req);
+  if (platform) return platform;
+  const offered = req.headers["sec-websocket-protocol"] || "";
+  if (offered.split(",")[0].trim() === BEARER_SUBPROTOCOL) return "web";
+  return null;
+}
 wss.on("connection", (ws, req) => {
   // Mesmo JWT das rotas HTTP (2026-09-10) — ver `tokenDoHandshake` acima
   // pros dois jeitos de ele chegar até aqui.
@@ -4584,7 +4612,7 @@ wss.on("connection", (ws, req) => {
         ws.close(4403, "account not active");
         return;
       }
-      registerPresenceSocket(ws, userId);
+      registerPresenceSocket(ws, userId, socketPlatform(req));
     })
     .catch((err) => {
       console.error("Erro ao validar o token do WebSocket:", err);
@@ -4606,21 +4634,47 @@ wss.on("connection", (ws, req) => {
     ws.isAlive = true;
   });
 
+  // HEARTBEAT DE APLICAÇÃO (2026-12-09). O navegador responde ao ping
+  // do protocolo sozinho, mas não conta nada pro JavaScript — então o
+  // Prisma Web não tinha como saber que a conexão estava viva numa tarde
+  // parada, derrubava o próprio socket depois de 90s sem mensagem, e
+  // cada queda dessas aparecia pra todo mundo como "saiu" (o bug do
+  // "some e aparece" na lista de membros).
+  //
+  // O site manda `{"type":"ping"}` de tempos em tempos e recebe
+  // `{"type":"pong"}` de volta, só ele — nada é anunciado pros outros.
+  // Qualquer outra coisa que chegue é ignorada.
+  ws.on("message", (data) => {
+    ws.isAlive = true;
+    let parsed;
+    try {
+      parsed = JSON.parse(data.toString());
+    } catch {
+      return;
+    }
+    if (parsed?.type === "ping" && ws.readyState === ws.OPEN) {
+      ws.send('{"type":"pong"}');
+    }
+  });
+
   // Extraído em 2026-09-10 pra rodar DEPOIS da checagem de revogação
   // (ver acima). Antes disso era código solto aqui no handler, e não
   // dava pra adiar sem duplicar.
   //
   // Tudo que registra a pessoa como presente mora aqui: enquanto a
   // validação não passar, o socket existe mas não conta como ninguém.
-  function registerPresenceSocket(socket, id) {
+  function registerPresenceSocket(socket, id, platform) {
     // Fechou (ou caiu) enquanto o banco respondia — nada a registrar.
     if (socket.readyState !== socket.OPEN) return;
 
     roomsWsClients.add(socket);
-    const cameOnline = presence.addSocket(id, socket);
+    // `changed` = os outros precisam saber (ficou online, ou abriu numa
+    // plataforma nova). Voltar dentro da carência de offline pela mesma
+    // plataforma é false: pra quem olha a lista, a pessoa nunca saiu.
+    const changed = presence.addSocket(id, socket, platform);
     console.log(
-      `[rooms] WS conectado (user ${id}, ${roomsWsClients.size} sockets) ` +
-        `${cameOnline ? "— ficou ONLINE" : "(já estava online em outra janela)"}`,
+      `[rooms] WS conectado (user ${id}, ${platform ?? "?"}, ${roomsWsClients.size} sockets) ` +
+        `${changed ? "— presença mudou" : "(já aparecia online)"}`,
     );
 
     // Snapshot imediato só pra ESTE socket, já filtrado pelo que ele
@@ -4632,15 +4686,16 @@ wss.on("connection", (ws, req) => {
         rooms: roomsVisibleTo(id),
         userAvatars: buildUserAvatarsDirectory(),
         presence: presenceSnapshot(),
+        presenceClients: presence.platformsSnapshot(),
       }),
     );
     // E o retrato das amizades dela (2026-10-21, ver friends.js). Um
     // `type` novo, que o app 1.5 ignora.
     socket.send(JSON.stringify({ type: "friends", ...friends.snapshotFor(id) }));
 
-    // Avisa os outros que essa pessoa entrou. Só quando é a PRIMEIRA
-    // janela dela: abrir uma segunda não muda nada pra ninguém.
-    if (cameOnline) {
+    // Avisa os outros que essa pessoa entrou. Só quando muda algo pra
+    // eles: uma segunda janela na mesma plataforma não muda nada.
+    if (changed) {
       // A preferência (available/busy) vive no banco; carrega pro cache
       // antes de anunciar, senão a pessoa apareceria como "online" por
       // um instante mesmo tendo deixado "ocupado" marcado.
@@ -4655,11 +4710,16 @@ wss.on("connection", (ws, req) => {
 
     socket.on("close", (code, reason) => {
       roomsWsClients.delete(socket);
-      // Só fica offline quando a ÚLTIMA janela dela cai.
-      if (presence.removeSocket(id, socket)) {
+      // Só fica offline quando a ÚLTIMA janela dela cai — e, desde
+      // 2026-12-09, só depois da carência (ver OFFLINE_GRACE_MS em
+      // presence.js). O callback roda no FIM dela, se a pessoa não
+      // voltou. O `true` imediato é o caso de sumir uma plataforma com
+      // outra ainda aberta.
+      const changedNow = presence.removeSocket(id, socket, () => {
         presencePreferenceCache.delete(id);
         broadcastRooms();
-      }
+      });
+      if (changedNow) broadcastRooms();
       console.log(
         `[rooms] cliente WS desconectado (code=${code}, reason=${reason}) — ` +
           `${roomsWsClients.size} total agora`,

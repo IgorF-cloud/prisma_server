@@ -44,35 +44,116 @@ const roomAllowList = new Map();
 // 2026-09-14 junto com o "um convite de pé por vez" (ver invite()).
 const pendingInvites = new Map();
 
-function addSocket(userId, ws) {
+// CARÊNCIA ANTES DO "OFFLINE" (2026-12-09)
+//
+// Bug real relatado: quem estava no Prisma Web ficava SUMINDO e
+// APARECENDO na lista de membros de todo mundo. O socket do site caía e
+// voltava (ver o heartbeat em realtime.ts do prisma_site_app), e cada
+// queda virava um "offline" anunciado na hora, seguido de um "online"
+// três segundos depois, quando a reconexão automática fechava.
+//
+// Uma reconexão rápida não é "saiu". Quando a ÚLTIMA conexão de alguém
+// cai, a pessoa continua aparecendo online por OFFLINE_GRACE_MS; se
+// voltar nesse meio-tempo, ninguém fica sabendo de nada. Vale pra
+// qualquer cliente — o app também reconecta em 3s quando a rede soluça.
+//
+// O que a carência NÃO mexe é o `isOnline` — esse continua dizendo se há
+// socket de verdade, porque é ele que decide se um convite tem pra quem
+// ser entregue. A carência é só sobre o que os OUTROS veem na lista.
+const OFFLINE_GRACE_MS = 10_000;
+
+// userId -> { timer, platforms } de quem está dentro da carência.
+// `platforms` guarda de onde a pessoa estava, pro ícone não sumir
+// durante a carência.
+const lingering = new Map();
+
+// De onde cada conexão vem (2026-12-09): "windows", "web", ... ou null
+// quando o cliente não se identificou (app anterior à 1.7, Android).
+// Guardado no próprio socket, que já é a unidade que este arquivo conta.
+function platformsOfSockets(sockets) {
+  const found = new Set();
+  for (const ws of sockets) {
+    if (ws.prismaPlatform) found.add(ws.prismaPlatform);
+  }
+  return [...found].sort();
+}
+
+// O que os OUTROS enxergam dessa pessoa — online + plataformas —, numa
+// string comparável. É o que decide se vale avisar todo mundo.
+function visibleState(userId) {
+  const set = socketsByUser.get(userId);
+  if (set) return `on:${platformsOfSockets(set).join(",")}`;
+  const linger = lingering.get(userId);
+  if (linger) return `on:${linger.platforms.join(",")}`;
+  return "off";
+}
+
+// Devolve true quando o que os outros enxergam MUDOU (ficou online, ou
+// ganhou uma plataforma nova) — o chamador usa pra decidir se avisa
+// todo mundo. Voltar de dentro da carência pela mesma plataforma devolve
+// false: pros outros, a pessoa nunca saiu.
+function addSocket(userId, ws, platform = null) {
+  const before = visibleState(userId);
+  ws.prismaPlatform = platform;
+
+  const linger = lingering.get(userId);
+  if (linger) {
+    clearTimeout(linger.timer);
+    lingering.delete(userId);
+  }
+
   let set = socketsByUser.get(userId);
   if (!set) {
     set = new Set();
     socketsByUser.set(userId, set);
   }
   set.add(ws);
-  // true = ficou online agora (antes tinha zero sockets), pro chamador
-  // saber se precisa avisar os outros.
-  return set.size === 1;
+  return visibleState(userId) !== before;
 }
 
-function removeSocket(userId, ws) {
+// Devolve true quando o que os outros enxergam mudou AGORA — hoje, só o
+// caso de fechar o site com o app ainda aberto (some a plataforma web).
+// A última conexão caindo NÃO devolve true: ela entra na carência, e
+// quem é avisado do "offline", lá no fim dela, é `onWentOffline`.
+function removeSocket(userId, ws, onWentOffline) {
   const set = socketsByUser.get(userId);
-  if (!set) return false;
+  if (!set || !set.has(ws)) return false;
+  const before = visibleState(userId);
+  const platforms = platformsOfSockets(set);
   set.delete(ws);
-  if (set.size === 0) {
-    socketsByUser.delete(userId);
-    return true; // ficou offline agora
-  }
+  if (set.size > 0) return visibleState(userId) !== before;
+
+  socketsByUser.delete(userId);
+  const timer = setTimeout(() => {
+    lingering.delete(userId);
+    onWentOffline?.();
+  }, OFFLINE_GRACE_MS);
+  // Não segura o processo vivo num shutdown só por causa disto.
+  timer.unref?.();
+  lingering.set(userId, { timer, platforms });
   return false;
 }
 
+// Há ao menos um socket VIVO agora? (convites dependem disto — ver acima)
 function isOnline(userId) {
   return socketsByUser.has(userId);
 }
 
+// Quem aparece online pros outros: conectados + quem está na carência.
 function onlineUserIds() {
-  return [...socketsByUser.keys()];
+  return [...new Set([...socketsByUser.keys(), ...lingering.keys()])];
+}
+
+// userId -> plataformas, só de quem tem alguma conhecida. Ausente = não
+// se sabe (a tela simplesmente não desenha ícone).
+function platformsSnapshot() {
+  const map = {};
+  for (const userId of onlineUserIds()) {
+    const set = socketsByUser.get(userId);
+    const platforms = set ? platformsOfSockets(set) : lingering.get(userId).platforms;
+    if (platforms.length > 0) map[userId] = platforms;
+  }
+  return map;
 }
 
 // Todo socket conectado, com o dono de cada um — usado pelo broadcast,
@@ -339,6 +420,7 @@ module.exports = {
   disconnectUser,
   isOnline,
   onlineUserIds,
+  platformsSnapshot,
   eachConnection,
   sendToUser,
   invite,
