@@ -39,6 +39,7 @@ const mail = require("./mail");
 const presence = require("./presence");
 const { setupAdminRoutes } = require("./admin");
 const { setupChatRoutes } = require("./chat");
+const { setupGiphyRoutes } = require("./giphy");
 const friends = require("./friends");
 const friendsDb = require("./db/friends");
 
@@ -2444,6 +2445,42 @@ app.get("/users", requireAuth, async (req, res) => {
   }
 });
 
+// PUT /users/:id/voice { deviceName, noiseSuppression, inputVolume }
+// (migration 012, 2026-12-17) — as configurações do microfone da live de
+// webcam. Vão INTEIRAS: o cliente sempre manda os três.
+//
+// `deviceName` é o nome do microfone (null = padrão do sistema). Ele só
+// é guardado e devolvido pro dono — nunca vai pra lista de ninguém.
+app.put("/users/:id/voice", requireAuth, requireSelf, async (req, res) => {
+  const id = Number(req.params.id);
+  const { deviceName, noiseSuppression, inputVolume } = req.body ?? {};
+
+  const nameOk =
+    deviceName === null || (typeof deviceName === "string" && deviceName.length <= 200);
+  if (
+    !nameOk ||
+    typeof noiseSuppression !== "boolean" ||
+    !Number.isInteger(inputVolume) ||
+    inputVolume < 0 ||
+    inputVolume > 100
+  ) {
+    return res.status(400).json({ error: "Configurações de voz inválidas" });
+  }
+
+  try {
+    const updated = await usersDb.setVoiceSettings(id, {
+      deviceName: deviceName ? deviceName.trim() || null : null,
+      noiseSuppression,
+      inputVolume,
+    });
+    if (!updated) return res.status(404).json({ error: "Usuário não encontrado" });
+    res.json(usersDb.privateUser(updated));
+  } catch (err) {
+    console.error("Erro ao salvar as configurações de voz:", err);
+    res.status(500).json({ error: "Erro interno ao salvar as configurações de voz" });
+  }
+});
+
 // PUT /users/:id/presence { preference } — "available" ou "busy".
 //
 // Só a PREFERÊNCIA entra aqui. Não existe "ficar offline" por esta rota:
@@ -2835,6 +2872,9 @@ function ejectFromRoomByUserId(room, userId) {
     })
     .catch((err) => console.error(`Erro ao tirar userId=${userId} da sala ${room.name}:`, err));
 }
+
+// Avatar pelo Giphy (2026-12-17) — ver giphy.js. A chave fica só aqui.
+setupGiphyRoutes({ app, requireAuth });
 
 // Chat temporario da live (2026-09-23) — ver chat.js pro desenho
 // inteiro (por que HTTP+WebSocket e nao data channel do LiveKit) e pra
@@ -3454,7 +3494,10 @@ app.delete("/ingress/:roomName", requireAuth, async (req, res) => {
 // e a identity deixaria de dizer qual é qual pra quem assiste.
 const WEB_PUBLISH_SOURCES = {
   screen: [TrackSource.SCREEN_SHARE, TrackSource.SCREEN_SHARE_AUDIO],
-  cam: [TrackSource.CAMERA],
+  // O microfone entra junto com a câmera (2026-12-17, app 1.7): a voz de
+  // quem transmite a webcam. A identity `-cam` continua dizendo que as
+  // duas trilhas são da webcam.
+  cam: [TrackSource.CAMERA, TrackSource.MICROPHONE],
 };
 
 // O código de sala é o do app (6 dígitos, gerado no cliente — ver

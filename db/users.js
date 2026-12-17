@@ -62,6 +62,9 @@ function publicUser(row) {
     // Quem esta online de verdade sai do presence.js, que olha os
     // WebSockets abertos — o banco nao sabe disso e nem deve saber.
     presence: row.presence_preference,
+    // "Membro desde" no mini perfil (2026-12-17, app 1.7). Aditivo:
+    // cliente antigo ignora o campo.
+    memberSince: row.created_at ?? null,
   };
 }
 
@@ -90,7 +93,41 @@ function privateUser(row) {
     // qualquer usuário quem vale a pena atacar.
     isAdmin: row.is_admin,
     status: row.status,
+    // Voz (migration 012): só pro dono, como o e-mail — o nome do
+    // microfone de alguém não vai pra lista de todo mundo. Os padrões
+    // preenchem o que nunca foi gravado.
+    voice: voiceOf(row.voice_settings),
   };
+}
+
+// Configurações de voz (migration 012). Os padrões são os pedidos pelo
+// usuário: microfone do sistema (`null`), supressão de ruído ligada e
+// volume de captação em 50 (o volume original do microfone).
+const DEFAULT_VOICE = { deviceName: null, noiseSuppression: true, inputVolume: 50 };
+
+function voiceOf(stored) {
+  const v = stored && typeof stored === "object" ? stored : {};
+  return {
+    deviceName:
+      typeof v.deviceName === "string" && v.deviceName ? v.deviceName : DEFAULT_VOICE.deviceName,
+    noiseSuppression:
+      typeof v.noiseSuppression === "boolean" ? v.noiseSuppression : DEFAULT_VOICE.noiseSuppression,
+    inputVolume:
+      Number.isInteger(v.inputVolume) && v.inputVolume >= 0 && v.inputVolume <= 100
+        ? v.inputVolume
+        : DEFAULT_VOICE.inputVolume,
+  };
+}
+
+// Grava a voz INTEIRA (a rota já validou os três campos). Voltar ao
+// padrão é mandar os padrões.
+async function setVoiceSettings(id, voice) {
+  const { rows } = await query(
+    `UPDATE users SET voice_settings = $1, updated_at = now()
+      WHERE id = $2 RETURNING *`,
+    [JSON.stringify(voice), id],
+  );
+  return rows[0] ?? null;
 }
 
 // A lista do PAINEL. Existe separada do publicUser/privateUser porque o
@@ -482,6 +519,7 @@ module.exports = {
   adminUser,
   touchLastLogin,
   setPresencePreference,
+  setVoiceSettings,
   listPinnedIds,
   pinUser,
   unpinUser,
